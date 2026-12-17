@@ -1,9 +1,22 @@
 import * as XLSX from "xlsx-js-style";
 import {
+  EXPORT_DAY_ORDER,
   EXPORT_SUMMARY_SHEET_NAME,
   EXCEL_WAITLIST_ORIGIN_COL,
+  SCHEDULE_ALLIANCE_COL,
+  SCHEDULE_SPEEDUP_COL,
+  SUMMARY_SHEET_COLUMNS,
+  allianceTotal,
+  exportDayLabel,
+  isSummaryNumber,
+  scheduleUsesSummaryColumns,
+  summarizeScheduleByAlliance,
+  summaryCell,
+  summaryRowsUseOwnDayColumns,
+  type AllianceSpeedupTotals,
   type ExcelDaySheetData,
   type ExcelExportData,
+  type SummarySheetColumn,
 } from "./export-grid";
 
 /** Light green (연두색) fill for header row and slot grid columns */
@@ -252,27 +265,249 @@ function buildDaySheet({
     }
   }
 
+  // Excel column-width dialog value (not character width). E = Player Name, F = Player ID.
+  const cols: XLSX.ColInfo[] = ws["!cols"] ?? [];
+  cols[4] = { width: 15 };
+  cols[5] = { width: 15 };
+  ws["!cols"] = cols;
+
+  return ws;
+}
+
+function staticSummarySheet(
+  rows: ExcelExportData["summary"]
+): XLSX.WorkSheet {
+  const ws = XLSX.utils.json_to_sheet(rows);
+  if (ws["!ref"]) {
+    const range = XLSX.utils.decode_range(ws["!ref"]);
+    applyHeaderRowStyle(ws, range.s.r, range.s.c, range.e.c);
+  }
+  return ws;
+}
+
+function daySheetHeaderOk(ws: XLSX.WorkSheet): boolean {
+  const alliance = ws[XLSX.utils.encode_cell({ r: 0, c: SCHEDULE_ALLIANCE_COL })]?.v;
+  const speedup = ws[XLSX.utils.encode_cell({ r: 0, c: SCHEDULE_SPEEDUP_COL })]?.v;
+  return alliance === "Alliance" && speedup === "Speedup (days)";
+}
+
+function sheetRange(sheet: string, col: string, lastRow: number): string {
+  return `${sheet}!$${col}$2:$${col}$${lastRow}`;
+}
+
+/** Monday cell may be "mon+tue=combined"; the first term is Monday's own speedup. */
+function firstTermSpeedupFormula(
+  sheet: string,
+  lastRow: number,
+  summaryRow: number
+): string {
+  const alliance = sheetRange(sheet, "G", lastRow);
+  const speedup = sheetRange(sheet, "H", lastRow);
+  return `SUMPRODUCT((${alliance}=$A${summaryRow})*("0"&TRIM(LEFT(SUBSTITUTE(${speedup}&"+","+",REPT(" ",30)),30))))`;
+}
+
+function summaryFormulasReady(
+  data: ExcelExportData,
+  daySheets: Map<string, XLSX.WorkSheet>
+): boolean {
+  if (!summaryRowsUseOwnDayColumns(data.summary)) return false;
+  const body = data.summary;
+  const last = body[body.length - 1];
+  if (last?.Alliance !== "Total") return false;
+  if (
+    body.slice(0, -1).some(
+      (row) =>
+        typeof row.Alliance !== "string" ||
+        row.Alliance === "" ||
+        row.Alliance === "Total"
+    )
+  ) {
+    return false;
+  }
+  for (const row of body) {
+    for (const header of SUMMARY_SHEET_COLUMNS) {
+      if (header === "Alliance") continue;
+      if (!isSummaryNumber(summaryCell(row, header))) return false;
+    }
+  }
+  return EXPORT_DAY_ORDER.every((day) => {
+    const name = exportDayLabel(day);
+    const sheet = data.days[name];
+    const ws = daySheets.get(name);
+    return (
+      sheet != null &&
+      ws != null &&
+      daySheetHeaderOk(ws) &&
+      scheduleUsesSummaryColumns(sheet.schedule)
+    );
+  });
+}
+
+function setFormulaCell(
+  ws: XLSX.WorkSheet,
+  row: number,
+  col: number,
+  formula: string,
+  value: number
+) {
+  ws[XLSX.utils.encode_cell({ r: row, c: col })] = {
+    t: "n",
+    v: value,
+    f: formula,
+    z: THOUSANDS_FORMAT,
+  };
+}
+
+/**
+ * Replace Summary numbers with formulas over day1/day2/day4 slot rows.
+ * Returns null when the sheet shape is not the one these formulas assume.
+ */
+function formulaSummarySheet(
+  data: ExcelExportData,
+  daySheets: Map<string, XLSX.WorkSheet>
+): XLSX.WorkSheet | null {
+  if (!summaryFormulasReady(data, daySheets)) return null;
+
+  const totalsByDay = new Map<string, AllianceSpeedupTotals>();
+  const lastRowByDay = new Map<string, number>();
+  for (const day of EXPORT_DAY_ORDER) {
+    const name = exportDayLabel(day);
+    const schedule = data.days[name].schedule;
+    const totals = summarizeScheduleByAlliance(
+      schedule,
+      name === "day1" ? "first-term" : "numeric"
+    );
+    if (!totals) return null;
+    totalsByDay.set(name, totals);
+    lastRowByDay.set(name, schedule.length + 1);
+  }
+
+  const alliances = data.summary.slice(0, -1);
+  const cached = alliances.map((row) => {
+    const alliance = String(row.Alliance);
+    const values = {} as Record<Exclude<SummarySheetColumn, "Alliance">, number>;
+    let players = 0;
+    let speedup = 0;
+    for (const dayName of ["day1", "day2", "day4"] as const) {
+      const totals = totalsByDay.get(dayName)!;
+      const dayPlayers = allianceTotal(totals, alliance, "players");
+      const daySpeedup = allianceTotal(totals, alliance, "speedup");
+      values[`${dayName} Players`] = dayPlayers;
+      values[`${dayName} Speedup`] = daySpeedup;
+      players += dayPlayers;
+      speedup += daySpeedup;
+    }
+    values["Total Players"] = players;
+    values["Total Speedup"] = speedup;
+    return values;
+  });
+
+  const canonical = data.summary.map((row) => {
+    const out: Record<string, string | number> = {};
+    for (const header of SUMMARY_SHEET_COLUMNS) {
+      out[header] = summaryCell(row, header) ?? "";
+    }
+    return out;
+  });
+  const ws = XLSX.utils.json_to_sheet(canonical);
+
+  const playerCols = [
+    ["day1", "B"],
+    ["day2", "D"],
+    ["day4", "F"],
+  ] as const;
+  const speedupCols = [
+    ["day1", "C"],
+    ["day2", "E"],
+    ["day4", "G"],
+  ] as const;
+
+  cached.forEach((values, i) => {
+    const row = i + 1;
+    const excelRow = i + 2;
+    for (const [dayName, col] of playerCols) {
+      const last = lastRowByDay.get(dayName)!;
+      setFormulaCell(
+        ws,
+        row,
+        XLSX.utils.decode_col(col),
+        `COUNTIF(${sheetRange(dayName, "G", last)},$A${excelRow})`,
+        values[`${dayName} Players`]
+      );
+    }
+    for (const [dayName, col] of speedupCols) {
+      const last = lastRowByDay.get(dayName)!;
+      const formula =
+        dayName === "day1"
+          ? firstTermSpeedupFormula(dayName, last, excelRow)
+          : `SUMIF(${sheetRange(dayName, "G", last)},$A${excelRow},${sheetRange(dayName, "H", last)})`;
+      setFormulaCell(
+        ws,
+        row,
+        XLSX.utils.decode_col(col),
+        formula,
+        values[`${dayName} Speedup`]
+      );
+    }
+    setFormulaCell(
+      ws,
+      row,
+      XLSX.utils.decode_col("H"),
+      `B${excelRow}+D${excelRow}+F${excelRow}`,
+      values["Total Players"]
+    );
+    setFormulaCell(
+      ws,
+      row,
+      XLSX.utils.decode_col("I"),
+      `C${excelRow}+E${excelRow}+G${excelRow}`,
+      values["Total Speedup"]
+    );
+  });
+
+  const totalRow = cached.length + 1;
+  const sumEnd = cached.length + 1;
+  for (let c = 1; c < SUMMARY_SHEET_COLUMNS.length; c++) {
+    const col = XLSX.utils.encode_col(c);
+    const value = cached.reduce(
+      (sum, row) => sum + row[SUMMARY_SHEET_COLUMNS[c] as Exclude<SummarySheetColumn, "Alliance">],
+      0
+    );
+    setFormulaCell(ws, totalRow, c, `SUM(${col}2:${col}${sumEnd})`, value);
+  }
+
+  applyHeaderRowStyle(ws, 0, 0, SUMMARY_SHEET_COLUMNS.length - 1);
   return ws;
 }
 
 export function buildStyledExcelWorkbook(data: ExcelExportData): ArrayBuffer {
   const wb = XLSX.utils.book_new();
+  const daySheets = new Map<string, XLSX.WorkSheet>();
 
   for (const [sheetName, day] of Object.entries(data.days)) {
+    const name = sheetName.slice(0, 31);
     const ws = buildDaySheet(day);
-    XLSX.utils.book_append_sheet(wb, ws, sheetName.slice(0, 31));
+    daySheets.set(name, ws);
+    XLSX.utils.book_append_sheet(wb, ws, name);
   }
 
-  const summaryWs = XLSX.utils.json_to_sheet(data.summary);
-  if (summaryWs["!ref"]) {
-    const range = XLSX.utils.decode_range(summaryWs["!ref"]);
-    applyHeaderRowStyle(summaryWs, range.s.r, range.s.c, range.e.c);
-  }
+  const summaryWs =
+    formulaSummarySheet(data, daySheets) ?? staticSummarySheet(data.summary);
   XLSX.utils.book_append_sheet(
     wb,
     summaryWs,
     EXPORT_SUMMARY_SHEET_NAME.slice(0, 31)
   );
+
+  // Excel keeps formula caches until something marks them dirty. Ask it to
+  // recalculate on open so a day-sheet edit made outside Excel is picked up.
+  const book = wb as XLSX.WorkBook & {
+    Workbook?: { CalcPr?: { fullCalcOnLoad?: boolean } };
+  };
+  book.Workbook = {
+    ...(book.Workbook ?? {}),
+    CalcPr: { ...(book.Workbook?.CalcPr ?? {}), fullCalcOnLoad: true },
+  };
 
   return XLSX.write(wb, { bookType: "xlsx", type: "array" }) as ArrayBuffer;
 }

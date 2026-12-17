@@ -14,8 +14,9 @@
  *
  * Runs V1–V5 checks on the result; exits 1 if any error.
  */
-import { mkdirSync, writeFileSync } from "fs";
-import { basename, dirname, extname, resolve } from "path";
+import { existsSync, mkdirSync, readdirSync, writeFileSync } from "fs";
+import { basename, dirname, extname, join, resolve } from "path";
+import { fileURLToPath } from "url";
 import { runAssignmentChecks } from "../../src/lib/assignment-checks";
 import { buildStyledExcelWorkbook } from "../../src/lib/build-excel-workbook";
 import {
@@ -29,6 +30,27 @@ import {
   type AssignmentMode,
   type DayOfWeek,
 } from "../../src/lib/types";
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const RESULTS_DIR = join(root, "results");
+
+/** Given path, or the same file name inside results/ (macOS NFD names included). */
+function resolveExistingWorkbook(input: string): string {
+  const direct = resolve(input);
+  if (existsSync(direct)) return direct;
+  const want = basename(input).normalize("NFC");
+  let names: string[] = [];
+  try {
+    names = readdirSync(RESULTS_DIR);
+  } catch {
+    names = [];
+  }
+  const hit = names.find((n) => n.normalize("NFC") === want);
+  if (hit) return join(RESULTS_DIR, hit);
+  throw new Error(
+    `파일을 찾지 못했습니다: ${want}\n${RESULTS_DIR} 에 있는지 확인해 주세요.`
+  );
+}
 
 function parseArgs() {
   const args = process.argv.slice(2);
@@ -54,9 +76,13 @@ function parseArgs() {
   return { input, out, mode };
 }
 
-/** Plan file name: same as the input, with (응답) replaced by (결과). */
+/**
+ * Plan file name: same as the input, with (응답) replaced by (결과).
+ * macOS stores Korean filenames in NFD; the literal here is NFC, so normalize
+ * before matching or "(결과)" gets appended instead of replacing "(응답)".
+ */
 function resultFileName(inputPath: string): string {
-  const name = basename(inputPath);
+  const name = basename(inputPath).normalize("NFC");
   if (name.includes("(응답)")) return name.replaceAll("(응답)", "(결과)");
   const ext = extname(name);
   const stem = ext ? name.slice(0, -ext.length) : name;
@@ -82,7 +108,7 @@ function main() {
   if (mode === "v2") console.log("  (Monday ranked by Mon + Tue speedup)");
   console.log("==============================\n");
 
-  const inputPath = resolve(input);
+  const inputPath = resolveExistingWorkbook(input);
   const { applicants, skipped } = parseGoogleFormExcel(inputPath, { mode });
   if (skipped.length) {
     console.log(`Skipped ${skipped.length} row(s):`);

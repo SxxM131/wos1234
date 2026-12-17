@@ -283,6 +283,176 @@ function formatThousands(n: number): string {
   return n.toLocaleString("en-US");
 }
 
+/**
+ * Summary columns are always that day's own figures.
+ * day1 Speedup is Monday's own speedup, never Mon+Tue, in both v1 and v2.
+ * (v2 still ranks Monday assignments by the combined value elsewhere.)
+ */
+export const SUMMARY_SHEET_COLUMNS = [
+  "Alliance",
+  "day1 Players",
+  "day1 Speedup",
+  "day2 Players",
+  "day2 Speedup",
+  "day4 Players",
+  "day4 Speedup",
+  "Total Players",
+  "Total Speedup",
+] as const;
+
+export type SummarySheetColumn = (typeof SUMMARY_SHEET_COLUMNS)[number];
+
+/** Older v2 workbooks used this header. New sheets always say "day1 Speedup". */
+export const LEGACY_V2_DAY1_SPEEDUP_HEADER = "day1 Speedup (v2: mon+tue)";
+
+/** Older v2 workbooks appended this column to explain the double-count. */
+export const LEGACY_SUMMARY_NOTE_HEADER = "Note";
+
+export const SCHEDULE_COLUMNS = [
+  "Day",
+  "Block (UTC)",
+  "Slot # (1-4)",
+  "Slot start (UTC)",
+  "Player Name",
+  "Player ID",
+  "Alliance",
+  "Speedup (days)",
+  "Status",
+] as const;
+
+/** G */
+export const SCHEDULE_ALLIANCE_COL = 6;
+/** H */
+export const SCHEDULE_SPEEDUP_COL = 7;
+
+/**
+ * First number of a Speedup cell, matching
+ * `"0"&TRIM(LEFT(SUBSTITUTE(H&"+","+",REPT(" ",30)),30))`.
+ * 72 and "1+300=301" → 72 and 1. Blank → 0. Unparseable → NaN.
+ */
+export function firstSpeedupTerm(
+  value: string | number | null | undefined
+): number {
+  if (typeof value === "number") return Number.isFinite(value) ? value : NaN;
+  if (value == null || value === "") return 0;
+  const padded = (String(value) + "+").replaceAll("+", " ".repeat(30));
+  const head = padded.slice(0, 30).trim();
+  if (head === "") return 0;
+  const n = Number(`0${head}`);
+  return Number.isFinite(n) ? n : NaN;
+}
+
+export function scheduleUsesSummaryColumns(
+  schedule: Record<string, string | number>[]
+): boolean {
+  if (schedule.length === 0) return false;
+  return schedule.every((row) => {
+    const keys = Object.keys(row);
+    return (
+      keys[SCHEDULE_ALLIANCE_COL] === SCHEDULE_COLUMNS[SCHEDULE_ALLIANCE_COL] &&
+      keys[SCHEDULE_SPEEDUP_COL] === SCHEDULE_COLUMNS[SCHEDULE_SPEEDUP_COL]
+    );
+  });
+}
+
+/**
+ * True when every row is the fixed Summary layout.
+ * A legacy v2 header name and a trailing-or-anywhere Note column are accepted
+ * and are not part of the layout that gets written.
+ */
+export function summaryRowsUseOwnDayColumns(
+  rows: Record<string, string | number>[]
+): boolean {
+  if (rows.length < 2) return false;
+  return rows.every((row) => {
+    const canonical: string[] = [];
+    for (const key of Object.keys(row)) {
+      if (key === LEGACY_SUMMARY_NOTE_HEADER) continue;
+      const header =
+        key === LEGACY_V2_DAY1_SPEEDUP_HEADER ? "day1 Speedup" : key;
+      canonical.push(header);
+    }
+    return (
+      canonical.length === SUMMARY_SHEET_COLUMNS.length &&
+      SUMMARY_SHEET_COLUMNS.every((header, i) => canonical[i] === header)
+    );
+  });
+}
+
+export function summaryCell(
+  row: Record<string, string | number>,
+  header: SummarySheetColumn
+): string | number | undefined {
+  if (header === "day1 Speedup") {
+    if ("day1 Speedup" in row) return row["day1 Speedup"];
+    if (LEGACY_V2_DAY1_SPEEDUP_HEADER in row) {
+      return row[LEGACY_V2_DAY1_SPEEDUP_HEADER];
+    }
+    return undefined;
+  }
+  return row[header];
+}
+
+/** Thousands-formatted summary numbers, or a plain finite number. */
+export function isSummaryNumber(value: string | number | undefined): boolean {
+  if (typeof value === "number") return Number.isFinite(value);
+  if (typeof value !== "string") return false;
+  return /^-?\d{1,3}(,\d{3})*$/.test(value);
+}
+
+export type AllianceSpeedupTotals = {
+  players: Map<string, number>;
+  speedup: Map<string, number>;
+};
+
+function allianceKey(alliance: string): string {
+  return alliance.toLowerCase();
+}
+
+/**
+ * Count assigned rows and sum speedups for one day sheet.
+ * `first-term` reads the Monday cell (number or "mon+tue=combined").
+ * `numeric` is SUMIF: only real numbers count, and a text speedup is rejected.
+ */
+export function summarizeScheduleByAlliance(
+  schedule: Record<string, string | number>[],
+  speedupMode: "first-term" | "numeric"
+): AllianceSpeedupTotals | null {
+  const players = new Map<string, number>();
+  const speedup = new Map<string, number>();
+
+  for (const row of schedule) {
+    const alliance = row.Alliance;
+    if (typeof alliance !== "string" || alliance === "") continue;
+    const key = allianceKey(alliance);
+    players.set(key, (players.get(key) ?? 0) + 1);
+
+    const raw = row["Speedup (days)"];
+    let amount: number;
+    if (speedupMode === "numeric") {
+      if (raw == null || raw === "") amount = 0;
+      else if (typeof raw === "number" && Number.isFinite(raw)) amount = raw;
+      else return null;
+    } else {
+      amount = firstSpeedupTerm(
+        raw as string | number | null | undefined
+      );
+      if (!Number.isFinite(amount)) return null;
+    }
+    speedup.set(key, (speedup.get(key) ?? 0) + amount);
+  }
+
+  return { players, speedup };
+}
+
+export function allianceTotal(
+  totals: AllianceSpeedupTotals,
+  alliance: string,
+  field: "players" | "speedup"
+): number {
+  return totals[field].get(allianceKey(alliance)) ?? 0;
+}
+
 /** Alliance rows × day1/day2/day4 columns (players + speedup), then Total. */
 export function allianceSummaryToExcelRows(
   daySummaries: DayAllianceSummary[]
